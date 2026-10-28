@@ -18,6 +18,8 @@ data/
 *.pkl
 chroma_db/
 
+# Milvus 容器数据卷（deploy/milvus/ 只提交 compose 文件）
+deploy/milvus/volumes/
 # IDE
 .vscode/
 .idea/

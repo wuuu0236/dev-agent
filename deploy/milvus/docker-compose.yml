@@ -1,0 +1,75 @@
+# Milvus Standalone —— 官方 compose（源自 milvus-io/milvus v2.6.13 分支）
+# 来源: https://raw.githubusercontent.com/milvus-io/milvus/v2.6.13/deployments/docker/standalone/docker-compose.yml
+# 镜像: etcd v3.5.25 | minio bitnamilegacy（官方 minio/minio 已下架，见下方注释）| milvus v2.6.12
+# 启动: docker compose -f deploy/milvus/docker-compose.yml up -d
+# 数据: 落在本目录 volumes/（已加入 .gitignore）
+
+services:
+  etcd:
+    container_name: milvus-etcd
+    image: quay.io/coreos/etcd:v3.5.25
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/etcd:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  minio:
+    container_name: milvus-minio
+    # ⚠️ 偏离官方 compose：官方用的 minio/minio 已于 2026-09 从 Docker Hub 下架
+    #    （MinIO 停止社区版分发，quay.io/minio 同期改为需登录），故改用 Bitnami 归档的
+    #    MinIO 社区版镜像。差异有三：镜像名、数据卷路径（/bitnami/minio/data）、
+    #    凭据变量名（MINIO_ROOT_*）。启动参数由镜像内 run.sh 提供，等价于官方写法。
+    #    注意：该镜像为 MinIO 最后一批社区构建（2025-05-24），已停更、不再有安全补丁，
+    #    仅因其只监听本机 Docker 网络与 localhost 端口而用于本地开发，勿暴露到公网。
+    image: bitnamilegacy/minio:latest
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9001:9001"
+      - "9000:9000"
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/minio:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  standalone:
+    container_name: milvus-standalone
+    image: milvusdb/milvus:v2.6.12
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+    - seccomp:unconfined
+    environment:
+      MINIO_REGION: us-east-1
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/milvus:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      - "etcd"
+      - "minio"
+
+networks:
+  default:
+    name: milvus
