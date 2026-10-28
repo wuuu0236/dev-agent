@@ -212,7 +212,7 @@ function ChatPage({ apiReady, kbId, kbName }) {
         .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content }));
       const res = await fetch("/api/ask/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ kb_id: kbId, question: q, history }),
       });
       if (!res.ok) throw new Error("HTTP " + res.status);
