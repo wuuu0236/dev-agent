@@ -553,10 +553,15 @@ def answer_log_api(kb_id: str | None = None, limit: int = 50,
 
 
 @router.get("/eval/history", summary="RAGAS 评估历史存档（摘要列表）")
-def eval_history(user: dict = Depends(get_current_user)):
+def eval_history(kb_id: str | None = None, user: dict = Depends(get_current_user)):
+    """kb_id 可选：不传返回全部，传了只返回该知识库的存档。
+
+    之前无论前端选的是哪个库都返回全部、前端又只取第一份，于是「换个知识库看评估，
+    数字还是上一个库的」。过滤收在后端，两个前端都不必各自实现一遍。
+    """
     from src.evaluation_ragas import list_history
 
-    return list_history()
+    return list_history(kb_id)
 
 
 @router.get("/eval/history/{filename}", summary="加载某一份评估存档的完整结果")
@@ -566,4 +571,26 @@ def eval_history_detail(filename: str, user: dict = Depends(get_current_user)):
     data = load_history(filename)
     if data is None:
         raise HTTPException(status_code=404, detail=f"评估存档不存在: {filename}")
+    return data
+
+
+@router.get("/eval/retrieval/history", summary="检索层评测存档（Recall@K / Hit@K / MRR）")
+def retrieval_eval_history(kb_id: str | None = None, user: dict = Depends(get_current_user)):
+    """检索层评测（scripts/eval_retrieval.py 产出）的存档列表。
+
+    与 RAGAS 存档是两套东西：这里只测召回，纯计算、不烧 LLM；
+    那批检索优化（精排 A/B）的 Recall/Hit/MRR 数据都在这里。
+    """
+    from src.evaluation_ragas import list_retrieval_history
+
+    return list_retrieval_history(kb_id)
+
+
+@router.get("/eval/retrieval/history/{filename}", summary="加载某一份检索层评测存档")
+def retrieval_eval_detail(filename: str, user: dict = Depends(get_current_user)):
+    from src.evaluation_ragas import load_retrieval_history
+
+    data = load_retrieval_history(filename)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"检索评测存档不存在: {filename}")
     return data
