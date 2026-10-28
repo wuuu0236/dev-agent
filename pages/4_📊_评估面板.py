@@ -443,9 +443,9 @@ st.divider()
 st.subheader("🗂️ 历史存档")
 from src.evaluation_ragas import list_history, load_history
 
-history = list_history()
+history = list_history(kb_id)   # 只列当前知识库的存档，与 React 评估面板同一口径
 if not history:
-    st.caption("暂无存档。跑「配置对比」并勾选保存后，结果会出现在这里。")
+    st.caption("该知识库暂无存档。跑「配置对比」并勾选保存后，结果会出现在这里。")
 else:
     labels = {f"[{h['timestamp']}] {', '.join(h['configs'])}（{h['test_size']}题）": h["file"] for h in history}
     sel_label = st.selectbox("查看历史对比结果", list(labels.keys()))

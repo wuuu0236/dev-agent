@@ -74,15 +74,6 @@ const MOCK_DOCS = [
 const MOCK_SOURCES = [
   { n: 1, file: "rag_agent_guide.md", page: 0, snippets: ["本手册介绍构建「知识库问答系统」（RAG）与「文件操作 Agent」的核心原理…"] },
 ];
-const MOCK_EVAL = {
-  timestamp: "2026-09-12",
-  test_size: 26,
-  results: [
-    { name: "粗排 only", metrics: { context_precision: 84, context_recall: 90, faithfulness: 82, answer_relevancy: 85 } },
-    { name: "精排 top5", metrics: { context_precision: 92, context_recall: 96, faithfulness: 89, answer_relevancy: 91 } },
-    { name: "精排 + BM25", metrics: { context_precision: 93, context_recall: 96, faithfulness: 90, answer_relevancy: 91 } },
-  ],
-};
 const MOCK_LOG = {
   stats: {
     total: 5, grounded: 3, ungrounded: 2, cache_hits: 1,
@@ -570,9 +561,8 @@ function UploadPage({ apiReady, kbId, kbs, refresh, notify }) {
 /* ============================================================
  * 评估面板
  * ============================================================ */
-function EvalPage({ evalData }) {
-  const data = evalData || MOCK_EVAL;
-  const results = data.results || [];
+function EvalPage({ evalData, retrievalList, retrievalData, kbName }) {
+  const results = (evalData && evalData.results) || [];
   const latest = results[results.length - 1] || { metrics: {} };
   const m = latest.metrics || {};
   const metrics = [
@@ -581,52 +571,129 @@ function EvalPage({ evalData }) {
     { key: "fa", name: "忠实度", value: Math.round(m.faithfulness || 0), desc: "回答是否严格基于检索内容" },
     { key: "ar", name: "答案相关性", value: Math.round(m.answer_relevancy || 0), desc: "回答是否切题" },
   ];
-  const avg = Math.round(metrics.reduce((a, x) => a + x.value, 0) / 4);
+  const hasRagas = results.length > 0;
+  const avg = hasRagas ? Math.round(metrics.reduce((a, x) => a + x.value, 0) / 4) : null;
+  const rl = retrievalList || [];
+  const fmt = (v) => (v === null || v === undefined ? "—" : (Number(v) * 100).toFixed(1) + "%");
+
+  if (!hasRagas && rl.length === 0) {
+    return (
+      <div className="card" style={{ padding: "34px 28px", textAlign: "center" }}>
+        <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
+          「{kbName || "当前知识库"}」还没有评估存档
+        </div>
+        <div style={{ fontSize: 13, color: "var(--text-3)", lineHeight: 2 }}>
+          评估不会在每次提问时自动跑——它要拿一批「问题 + 参考答案」把整条链路回放一遍再算指标。<br />
+          跑一次：Streamlit 第 4 页「评估面板」→ 选测试集 → 跑 RAGAS / 配置对比；<br />
+          或命令行 <code style={{ background: "var(--bg-2)", padding: "1px 6px", borderRadius: 4 }}>python run_eval_experiment.py</code>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div>
+      {hasRagas && (
+        <div style={{ fontSize: 12, color: "var(--text-3)", marginBottom: 10, lineHeight: 1.7 }}>
+          存档 {evalData.file || "—"} · 跑于 {(evalData.timestamp || "").slice(0, 19)} · {results.length} 组配置 · 只显示当前知识库的结果
+        </div>
+      )}
       <div className="stat-grid">
-        <div className="card stat-card"><div className="label">最新配置综合均分</div><div className="value" style={{ color: "var(--accent)" }}>{avg}</div><div className="hint">{latest.name || "—"}</div></div>
-        <div className="card stat-card"><div className="label">测试集规模</div><div className="value">{data.test_size || "—"}</div><div className="hint">RAGAS 四维评估</div></div>
+        <div className="card stat-card"><div className="label">最新配置综合均分</div><div className="value" style={{ color: "var(--accent)" }}>{avg === null ? "—" : avg}</div><div className="hint">{latest.name || "暂无 RAGAS 存档"}</div></div>
+        <div className="card stat-card"><div className="label">测试集规模</div><div className="value">{(evalData && evalData.test_size) || "—"}</div><div className="hint">RAGAS 四维评估</div></div>
         <div className="card stat-card"><div className="label">配置数量</div><div className="value">{results.length}</div><div className="hint">同测试集对比</div></div>
-        <div className="card stat-card"><div className="label">评估时间</div><div className="value" style={{ fontSize: 18 }}>{(data.timestamp || "—").slice(0, 10)}</div><div className="hint">本地历史存档</div></div>
+        <div className="card stat-card"><div className="label">评估时间</div><div className="value" style={{ fontSize: 18 }}>{((evalData && evalData.timestamp) || "—").slice(0, 10)}</div><div className="hint">本地历史存档</div></div>
       </div>
-      <div className="eval-layout">
-        <div className="card" style={{ padding: "18px 20px" }}>
-          <div className="section-title">🎯 RAGAS 四维指标 · {latest.name || "—"}</div>
-          <div className="radar-wrap"><Radar metrics={metrics} /></div>
-          <div className="metric-list">
-            {metrics.map((x) => (
-              <div key={x.key}>
-                <div className="metric-row">
-                  <span className="name">{x.name}</span>
-                  <div className="metric-bar"><div className="metric-fill" style={{ width: x.value + "%" }}></div></div>
-                  <span className="val">{x.value}</span>
+      {hasRagas ? (
+        <div className="eval-layout">
+          <div className="card" style={{ padding: "18px 20px" }}>
+            <div className="section-title">🎯 RAGAS 四维指标 · {latest.name || "—"}</div>
+            <div className="radar-wrap"><Radar metrics={metrics} /></div>
+            <div className="metric-list">
+              {metrics.map((x) => (
+                <div key={x.key}>
+                  <div className="metric-row">
+                    <span className="name">{x.name}</span>
+                    <div className="metric-bar"><div className="metric-fill" style={{ width: x.value + "%" }}></div></div>
+                    <span className="val">{x.value}</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 3, paddingLeft: 160 }}>{x.desc}</div>
                 </div>
-                <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 3, paddingLeft: 160 }}>{x.desc}</div>
-              </div>
-            ))}
+              ))}
+            </div>
+          </div>
+          <div className="card">
+            <div style={{ padding: "16px 18px 0" }} className="section-title">🔬 配置对比（同测试集）</div>
+            <table className="compare-table" style={{ marginTop: 6 }}>
+              <thead><tr><th>配置</th><th>精确率</th><th>召回率</th><th>忠实度</th><th>相关性</th></tr></thead>
+              <tbody>
+                {results.map((r, i) => (
+                  <tr key={i} style={i === results.length - 1 ? { background: "var(--accent-soft)" } : {}}>
+                    <td style={{ fontWeight: 600 }}>{r.name}
+                      {i === results.length - 1 && <span className="tag" style={{ marginLeft: 6, background: "var(--accent)", color: "#fff" }}>最新</span>}</td>
+                    <td>{Math.round((r.metrics && r.metrics.context_precision) || 0)}</td>
+                    <td>{Math.round((r.metrics && r.metrics.context_recall) || 0)}</td>
+                    <td>{Math.round((r.metrics && r.metrics.faithfulness) || 0)}</td>
+                    <td>{Math.round((r.metrics && r.metrics.answer_relevancy) || 0)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
-        <div className="card">
-          <div style={{ padding: "16px 18px 0" }} className="section-title">🔬 配置对比（同测试集）</div>
-          <table className="compare-table" style={{ marginTop: 6 }}>
-            <thead><tr><th>配置</th><th>精确率</th><th>召回率</th><th>忠实度</th><th>相关性</th></tr></thead>
+      ) : (
+        <div className="card" style={{ padding: "20px 22px", marginBottom: 4, fontSize: 13, color: "var(--text-3)", lineHeight: 1.8 }}>
+          该知识库还没有 RAGAS 四维存档，下面只有检索层评测。<br />
+          跑一次 RAGAS：Streamlit 第 4 页「评估面板」→ 选测试集 → 跑 RAGAS / 配置对比。
+        </div>
+      )}
+
+      <div className="card" style={{ marginTop: 16, padding: "18px 20px" }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
+          <div className="section-title">🔍 检索层评测（Recall / Hit / MRR）</div>
+          <div style={{ fontSize: 12, color: "var(--text-3)" }}>{rl.length} 份存档</div>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-3)", margin: "6px 0 12px", lineHeight: 1.8 }}>
+          只测召回、不含生成，与上面的 RAGAS 四维是两套指标（这个不烧 LLM，纯计算）。数据由
+          <code style={{ background: "var(--bg-2)", padding: "1px 5px", borderRadius: 4, margin: "0 3px" }}>scripts/eval_retrieval.py</code>
+          产出。
+        </div>
+        {rl.length === 0 ? (
+          <div className="empty-tip" style={{ padding: "14px 0", fontSize: 13 }}>该知识库暂无检索层评测存档</div>
+        ) : (
+          <table className="compare-table">
+            <thead>
+              <tr><th>时间</th><th>配置</th><th>题数</th><th>Recall@K</th><th>Hit@K</th><th>Hit@1</th><th>MRR</th></tr>
+            </thead>
             <tbody>
-              {results.map((r, i) => (
-                <tr key={i} style={i === results.length - 1 ? { background: "var(--accent-soft)" } : {}}>
-                  <td style={{ fontWeight: 600 }}>{r.name}
-                    {i === results.length - 1 && <span className="tag" style={{ marginLeft: 6, background: "var(--accent)", color: "#fff" }}>最新</span>}</td>
-                  <td>{Math.round((r.metrics && r.metrics.context_precision) || 0)}</td>
-                  <td>{Math.round((r.metrics && r.metrics.context_recall) || 0)}</td>
-                  <td>{Math.round((r.metrics && r.metrics.faithfulness) || 0)}</td>
-                  <td>{Math.round((r.metrics && r.metrics.answer_relevancy) || 0)}</td>
+              {rl.map((r, i) => (
+                <tr key={r.file || i} style={i === 0 ? { background: "var(--accent-soft)" } : {}}>
+                  <td>{(r.timestamp || "").slice(0, 16).replace("T", " ")}</td>
+                  <td style={{ fontWeight: 600 }}>
+                    top_k={r.top_k}{r.rerank ? " + 精排" : " · 无精排"}
+                    {r.bm25_weight !== null && r.bm25_weight !== undefined && (
+                      <span style={{ fontWeight: 400, color: "var(--text-3)", marginLeft: 6 }}>
+                        bm25 {r.bm25_weight} / vec {r.vector_weight !== undefined ? r.vector_weight : "—"}
+                      </span>
+                    )}
+                  </td>
+                  <td>{r.cases_total || "—"}</td>
+                  <td>{fmt(r.recall)}</td>
+                  <td>{fmt(r.hit)}</td>
+                  <td>{fmt(r.hit1)}</td>
+                  <td>{fmt(r.mrr)}</td>
                 </tr>
               ))}
-              {results.length === 0 && <tr><td colSpan="5" className="empty-tip">暂无评估存档</td></tr>}
             </tbody>
           </table>
-        </div>
+        )}
+        {retrievalData && (retrievalData.summary || {}).cases_negative > 0 && (
+          <div style={{ fontSize: 12, color: "var(--text-3)", marginTop: 10 }}>
+            最新一份含 {retrievalData.summary.cases_negative} 条负样本（库里没有答案的题），
+            其最高检索分 {(Number(retrievalData.summary.negative_top_score_max || 0)).toFixed(4)}——
+            负样本分越低，说明拒答门槛越好设。
+          </div>
+        )}
       </div>
     </div>
   );
@@ -804,6 +871,8 @@ function App() {
   const [stats, setStats] = useState(null);
   const [logData, setLogData] = useState(null);
   const [evalData, setEvalData] = useState(null);
+  const [retrievalList, setRetrievalList] = useState([]);
+  const [retrievalData, setRetrievalData] = useState(null);
   const [notice, setNotice] = useState(null);
 
   const notify = (msg) => { setNotice(msg); setTimeout(() => setNotice(null), 4000); };
@@ -820,12 +889,23 @@ function App() {
     try { setLogData(await apiGet(`/api/answer_log?kb_id=${id}&limit=50`)); } catch { setLogData(null); }
   };
 
-  const loadEval = async () => {
+  const loadEval = async (id) => {
+    // 只取当前知识库的存档：之前不分库、永远取最新一份，换个库看到的还是上一个库的数字
     try {
-      const list = await apiGet("/api/eval/history");
-      const pick = list.find((x) => (x.configs || []).length > 0) || list[0];
-      if (pick) setEvalData(await apiGet("/api/eval/history/" + pick.file));
+      const list = await apiGet("/api/eval/history?kb_id=" + encodeURIComponent(id));
+      const pick = (list || []).find((x) => (x.configs || []).length > 0);
+      if (pick) {
+        const detail = await apiGet("/api/eval/history/" + pick.file);
+        setEvalData({ ...detail, file: pick.file });
+      } else setEvalData(null);
     } catch { setEvalData(null); }
+    // 检索层评测（Recall/Hit/MRR）：另一套存档、另一套指标
+    try {
+      const rl = await apiGet("/api/eval/retrieval/history?kb_id=" + encodeURIComponent(id));
+      setRetrievalList(rl || []);
+      if ((rl || []).length) setRetrievalData(await apiGet("/api/eval/retrieval/history/" + rl[0].file));
+      else setRetrievalData(null);
+    } catch { setRetrievalList([]); setRetrievalData(null); }
   };
 
   // 探活 + 拉初始数据：登录后才做（端点全部要 token）。退出登录时清态并回到登录页。
@@ -847,7 +927,7 @@ function App() {
     return () => window.removeEventListener(AUTH_LOST_EVENT, onLost);
   }, []);
 
-  useEffect(() => { if (apiReady === true && kbId) { loadKbData(kbId); loadEval(); } }, [apiReady, kbId]);
+  useEffect(() => { if (apiReady === true && kbId) { loadKbData(kbId); loadEval(kbId); } }, [apiReady, kbId]);
 
   if (!isDemoProtocol && !auth) return <LoginPage onLogin={setAuth} />;
 
@@ -911,7 +991,7 @@ function App() {
             refresh={() => loadKbData(kbId)} notify={notify} />}
           {page === "upload" && <UploadPage apiReady={apiReady} kbId={kbId} kbs={kbs}
             refresh={() => loadKbData(kbId)} notify={notify} />}
-          {page === "eval" && <EvalPage evalData={evalData} />}
+          {page === "eval" && <EvalPage evalData={evalData} retrievalList={retrievalList} retrievalData={retrievalData} kbName={kbName} />}
           {page === "log" && <LogPage logData={logData} kbId={kbId} apiReady={apiReady} />}
         </div>
       </div>
