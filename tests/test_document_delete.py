@@ -1,76 +1,102 @@
 """文档删除的两侧一致性测试。
 
 背景（这是个真实存在过的 bug）：
-  documents 表（SQLite）存元数据，chunk 内容存 Chroma。原来的删除只跑了
-  `DELETE FROM documents`，Chroma 里的 chunk 一个没动 —— 结果是文档从列表
+  documents 表（SQLite）存元数据，chunk 内容存向量库。原来的删除只跑了
+  `DELETE FROM documents`，向量库里的 chunk 一个没动 —— 结果是文档从列表
   里消失、内容却仍然被检索到、答案里还在引用它（幽灵引用）。
 
 这组测试锁住两条不变量：
   1. 按来源删除只影响该来源，不误伤同库其他文档
   2. 同来源重新入库是「替换」而非「叠加」——否则修订版变短时，尾部旧 chunk
      会因 id 没被覆盖而永久残留
+
+2026-10 从 Chroma 迁到 Milvus 时重写了替身（FakeClient 等）：
+  替身从"实现 Chroma 的 collection 对象"改成"实现 MilvusClient 的那几个方法"。
+  被测的两条不变量一个字没变——变的是底层怎么存。
+  ⚠️ 替身只用来隔离**外部服务依赖**（让 CI 无 Milvus 也能跑）；
+  真服务上的行为一致性由 tests/test_vector_store_milvus.py 负责（需 Milvus 在线）。
 """
 import pytest
 
 from src import vector_store
 
 
-class FakeCollection:
-    """内存版 Chroma collection，只实现这条链路用到的三个方法。"""
+def _match(expr, f) -> bool:
+    """极简 Milvus 过滤表达式求值：只支持本测试用到的 `字段 == "值"` 与 && 连接。
+
+    刻意不做得更通用——替身越像真数据库，越容易掩盖真实的语法差异。
+    """
+    for clause in expr.split("&&"):
+        clause = clause.strip()
+        if "==" not in clause:
+            continue
+        field, _, value = clause.partition("==")
+        field = field.strip()
+        value = value.strip().strip('"').replace('\\"', '"')
+        if str(f.get(field, "")) != value:
+            return False
+    return True
+
+
+class FakeMilvusClient:
+    """内存版 MilvusClient，只实现这条链路用到的五个方法。
+
+    语义按 Milvus 的真实行为对齐：
+      · `query` 返回行字典列表（不是 Chroma 那种按列并行的 dict）
+      · 删除用过滤表达式，不是主键列表
+      · 计数走 `count(*)` 聚合——不能用"累计写入量"，
+        真 Milvus 的 get_collection_stats().row_count 删除后不下降（见 vector_store 注释）
+    """
 
     def __init__(self):
-        self.docs: dict[str, str] = {}
-        self.metas: dict[str, dict] = {}
+        self.cols: dict[str, dict[str, dict]] = {}   # name → {id: row}
 
-    def add(self, ids, documents, embeddings, metadatas):
-        for i, cid in enumerate(ids):
-            self.docs[cid] = documents[i]
-            self.metas[cid] = metadatas[i]
+    def has_collection(self, name):
+        return name in self.cols
 
-    def get(self, where=None, **kwargs):
-        ids = [
-            cid for cid, meta in self.metas.items()
-            if not where or all(meta.get(k) == v for k, v in where.items())
-        ]
-        return {
-            "ids": ids,
-            "documents": [self.docs[i] for i in ids],
-            "metadatas": [self.metas[i] for i in ids],
-        }
+    def create_collection(self, name, schema=None, index_params=None):
+        self.cols[name] = {}
 
-    def delete(self, ids):
-        for cid in ids:
-            self.docs.pop(cid, None)
-            self.metas.pop(cid, None)
-
-    def count(self):
-        return len(self.docs)
-
-
-class FakeClient:
-    def __init__(self):
-        self.cols: dict[str, FakeCollection] = {}
-
-    def get_collection(self, name):
-        if name not in self.cols:
-            raise ValueError(f"collection {name} does not exist")
-        return self.cols[name]
-
-    def create_collection(self, name, metadata=None):
-        self.cols[name] = FakeCollection()
-        return self.cols[name]
-
-    def delete_collection(self, name):
+    def drop_collection(self, name):
         self.cols.pop(name, None)
+
+    def describe_collection(self, name):
+        return {"fields": [{"name": "vector", "params": {"dim": 2}}]}
+
+    def upsert(self, collection_name, rows, **kw):
+        for r in rows:
+            self.cols[collection_name][r["id"]] = dict(r)
+
+    def query(self, collection_name, filter=None, output_fields=None, **kw):
+        rows = [r for r in self.cols.get(collection_name, {}).values()
+                if not filter or _match(filter, r)]
+        if output_fields and output_fields[0].startswith("count("):
+            return [{"count(*)": len(rows)}]
+        return [dict(r) for r in rows]
+
+    def delete(self, collection_name, filter=None, ids=None, **kw):
+        col = self.cols.get(collection_name, {})
+        targets = list(ids) if ids else [cid for cid, r in col.items()
+                                         if _match(filter, r)]
+        for cid in targets:
+            col.pop(cid, None)
+        return {"delete_count": len(targets)}
+
+    def flush(self, collection_name, **kw):
+        pass
 
 
 @pytest.fixture
 def fake_chroma(monkeypatch):
-    """把 vector_store 的 chroma 客户端换成内存实现，并短路掉真实 embedding 调用。"""
-    client = FakeClient()
+    """把 vector_store 的 Milvus 客户端换成内存实现，并短路掉真实 embedding 调用。
+
+    夹具名保留 `fake_chroma`（历史名）：它现在提供的是 Milvus 替身，
+    但改名会牵动所有用例的签名，收益只有"名字好看"。
+    """
+    client = FakeMilvusClient()
     monkeypatch.setattr(vector_store, "_get_client", lambda: client)
     monkeypatch.setattr(vector_store, "_clear_query_cache", lambda kb_id: None)
-    # 向量化是外部 API，测试里只需要「有向量」这个事实
+    # 向量化是外部 API，测试里只需要「有向量」这个事实（维度须与 schema 一致）
     monkeypatch.setattr(
         vector_store, "embed_texts",
         lambda texts: [[0.1, 0.2] for _ in texts],
@@ -95,12 +121,12 @@ def _seed(client, kb_id: str, source: str, n: int):
 
 def test_delete_removes_all_chunks_of_source(fake_chroma):
     _seed(fake_chroma, "kb1", "a.md", 3)
-    assert fake_chroma.get_collection("kb_kb1").count() == 3
+    assert vector_store.collection_count("kb1") == 3
 
     removed = vector_store.delete_chunks_by_source("kb1", "a.md")
 
     assert removed == 3
-    assert fake_chroma.get_collection("kb_kb1").count() == 0
+    assert vector_store.collection_count("kb1") == 0
 
 
 def test_delete_only_touches_target_source(fake_chroma):
@@ -110,10 +136,9 @@ def test_delete_only_touches_target_source(fake_chroma):
 
     vector_store.delete_chunks_by_source("kb1", "a.md")
 
-    remaining = fake_chroma.get_collection("kb_kb1").get()
-    sources = {m["source"] for m in remaining["metadatas"]}
-    assert sources == {"b.md"}
-    assert len(remaining["ids"]) == 2
+    remaining = vector_store.get_all_chunks("kb1")
+    assert {c["source"] for c in remaining} == {"b.md"}
+    assert len(remaining) == 2
 
 
 def test_delete_missing_collection_is_not_an_error(fake_chroma):
@@ -124,7 +149,7 @@ def test_delete_missing_collection_is_not_an_error(fake_chroma):
 def test_delete_unknown_source_returns_zero(fake_chroma):
     _seed(fake_chroma, "kb1", "a.md", 2)
     assert vector_store.delete_chunks_by_source("kb1", "ghost.md") == 0
-    assert fake_chroma.get_collection("kb_kb1").count() == 2
+    assert vector_store.collection_count("kb1") == 2
 
 
 # --- add_chunks 的 replace_source ---
@@ -139,9 +164,9 @@ def test_reupload_shorter_file_leaves_no_orphan_chunks(fake_chroma):
 
     vector_store.add_chunks("kb1", _chunks("a.md", 6))
 
-    col = fake_chroma.get_collection("kb_kb1")
-    assert col.count() == 6
-    assert sorted(col.docs) == [f"a.md_chunk{i}" for i in range(6)]
+    assert vector_store.collection_count("kb1") == 6
+    assert sorted(c["chunk_id"] for c in vector_store.get_all_chunks("kb1")) == \
+        [f"a.md_chunk{i}" for i in range(6)]
 
 
 def test_reupload_does_not_affect_other_sources(fake_chroma):
@@ -150,9 +175,8 @@ def test_reupload_does_not_affect_other_sources(fake_chroma):
 
     vector_store.add_chunks("kb1", _chunks("a.md", 1))
 
-    col = fake_chroma.get_collection("kb_kb1")
-    assert col.count() == 3  # a 的 1 块 + b 的 2 块
-    assert {m["source"] for m in col.metas.values()} == {"a.md", "b.md"}
+    assert vector_store.collection_count("kb1") == 3  # a 的 1 块 + b 的 2 块
+    assert {c["source"] for c in vector_store.get_all_chunks("kb1")} == {"a.md", "b.md"}
 
 
 def test_disabling_replace_demonstrates_the_orphan_bug(fake_chroma):
@@ -165,9 +189,9 @@ def test_disabling_replace_demonstrates_the_orphan_bug(fake_chroma):
 
     vector_store.add_chunks("kb1", _chunks("a.md", 1), replace_source=False)
 
-    col = fake_chroma.get_collection("kb_kb1")
-    assert col.count() == 3                     # 1 个新的 + 2 个残留
-    assert "a.md_chunk2" in col.docs            # 残留的旧内容
+    ids = {c["chunk_id"] for c in vector_store.get_all_chunks("kb1")}
+    assert vector_store.collection_count("kb1") == 3  # 1 个新的 + 2 个残留
+    assert "a.md_chunk2" in ids                        # 残留的旧内容
 
 
 # --- database.delete_document ---

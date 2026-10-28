@@ -14,6 +14,11 @@ langchain>=0.3.0,<1.0
 streamlit>=1.28.0
 
 # --- 向量检索 ---
+# Milvus 客户端（2026-10 由 Chroma 迁移而来）
+pymilvus>=2.5.0
+# chromadb 已不再被任何代码 import。暂时留着是为了 data/chroma/ —— 那是迁移前的
+# 数据原文，Milvus 侧出问题时要靠它对照排查（见 scripts/migrate_to_milvus.py）。
+# 确认 Milvus 稳定后可以把这一行和那个目录一起清掉。
 chromadb>=0.4.0
 numpy>=1.24.0
 

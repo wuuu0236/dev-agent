@@ -200,36 +200,38 @@ def test_bm25_path_carries_chunk_index(monkeypatch):
 # ================================================================
 
 def test_get_chunks_by_source_range_maps_and_sorts(monkeypatch):
-    """fake collection.get 返回乱序结果 → 按 chunk_index 升序 + 字段映射。"""
+    """Milvus 返回乱序结果 → 按 chunk_index 升序 + 字段映射。
+
+    断言的是**行为**（范围条件、字段形状、排序），不是底层数据库的 API 形状。
+    这里刻意把 Milvus 的 filter 表达式捕获下来，只验证「source 与 chunk_index
+    的上下界都进了过滤条件」这一件事——锁死 `where={"$and": [...]}` 那种
+    Chroma 专有语法没有意义：换库后它必然失效，而它失效不代表功能坏了
+    （2026-10 从 Chroma 迁移到 Milvus 时正是这里需要改）。
+    """
     captured = {}
 
-    class _FakeCollection:
-        def get(self, where=None, include=None):
-            captured["where"] = where
-            captured["include"] = include
-            return {
-                "ids": ["b_chunk3", "b_chunk1"],
-                "documents": ["块3", "块1"],
-                "metadatas": [
-                    {"source": "b.md", "page": 2, "chunk_index": 3},
-                    {"source": "b.md", "page": 1, "chunk_index": 1},
-                ],
-            }
-
     class _FakeClient:
-        def get_collection(self, name):
-            return _FakeCollection()
+        def has_collection(self, name):
+            return True
+
+        def query(self, collection_name, filter=None, output_fields=None, **kw):
+            captured["filter"] = filter
+            captured["output_fields"] = output_fields
+            return [
+                {"text": "块3", "source": "b.md", "page": 2, "chunk_index": 3},
+                {"text": "块1", "source": "b.md", "page": 1, "chunk_index": 1},
+            ]
 
     monkeypatch.setattr(vs, "_get_client", lambda: _FakeClient())
 
     out = vs.get_chunks_by_source_range("kb", "b.md", 0, 4)
 
-    # where 过滤条件正确（source + chunk_index 范围），按 chunk_index 升序
-    assert captured["where"] == {"$and": [
-        {"source": {"$eq": "b.md"}},
-        {"chunk_index": {"$gte": 0}},
-        {"chunk_index": {"$lte": 4}},
-    ]}
+    # 过滤条件必须同时含 source 与 chunk_index 的上下界
+    expr = captured["filter"]
+    assert 'source == "b.md"' in expr
+    assert "chunk_index >= 0" in expr
+    assert "chunk_index <= 4" in expr
+    # 按 chunk_index 升序 + 字段映射正确
     assert [c["chunk_index"] for c in out] == [1, 3]
     assert out[0]["content"] == "块1"
     assert out[0]["source"] == "b.md"

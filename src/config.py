@@ -11,12 +11,25 @@ load_dotenv()
 PROJECT_ROOT = Path(__file__).parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 DB_PATH = DATA_DIR / "datalens.db"
-CHROMA_DIR = DATA_DIR / "chroma"
 UPLOAD_DIR = DATA_DIR / "uploads"
 
 # 确保目录存在
-for d in [DATA_DIR, CHROMA_DIR, UPLOAD_DIR]:
+for d in [DATA_DIR, UPLOAD_DIR]:
     d.mkdir(parents=True, exist_ok=True)
+
+# --- 向量库（Milvus，2026-10 由 Chroma 迁移而来）---
+# Milvus 是**独立服务**（Docker 容器），不再像 Chroma 那样是本机的库目录，
+# 因此这里配的是服务地址而不是路径。
+# 启动：docker compose -f deploy/milvus/docker-compose.yml up -d
+# 旧配置 CHROMA_DIR 已不再被任何代码使用；`data/chroma/` 目录保留不删，
+# 它是迁移前的数据原文，万一 Milvus 侧出问题可以对照排查（见 scripts/migrate_to_milvus.py）。
+MILVUS_URI = os.getenv("MILVUS_URI", "http://127.0.0.1:19530")
+# Milvus 未开鉴权时这一项**本就该是没有的**，所以默认值用 None 而不是空串——
+# 空串 vs 缺失在 Milvus 客户端里等价（实测两者都能连上），但 None 让
+# 「可选」这个语义写在类型上，也让 .env.example 不必写 `MILVUS_TOKEN=` 这种
+# 会覆盖默认值的空赋值（见 tests/test_env_example.py 的 TestNoAssignmentTraps）。
+# 部署成需要鉴权的实例（或换 Zilliz Cloud）时，在此填 "用户名:密码"。
+MILVUS_TOKEN = os.getenv("MILVUS_TOKEN") or ""
 
 
 def kb_upload_dir(kb_id: str) -> Path:

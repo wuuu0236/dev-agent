@@ -66,13 +66,50 @@ class AskResponse(BaseModel):
     log_id: int | None = None
 
 
+def _require_vector_store() -> None:
+    """向量库不可达时直接返回 503，而不是让调用链抛出 gRPC 异常变成 500。
+
+    为什么单独做成一个前置检查：
+      · Milvus 是**外部服务**，挂了属于「依赖不可用」（503），不是「服务端 bug」（500）。
+        前端/监控看到 500 会去翻代码，看到 503 才知道该去起容器。
+      · 检索、入库、重建索引、问答四条链路全部依赖它，检查放在入口一次，
+        就不必在每个函数里各写一遍 try/except。
+      · 错误文案里带上启动命令，用户不必回来问「怎么办」。
+
+    只在会碰到向量库的端点调用；不碰库的端点（登录、日志、评估历史）不受影响。
+    """
+    from src.vector_store import ensure_ready
+
+    ready, detail = ensure_ready()
+    if not ready:
+        raise HTTPException(status_code=503, detail=detail)
+
+
 # ================================================================
 # 端点
 # ================================================================
 
 @router.get("/health", summary="健康检查")
 def health():
-    return {"status": "ok", "service": "DataLens Web API"}
+    """服务健康检查：**同时报告向量库（Milvus）是否可达**。
+
+    为什么必须带向量库状态：Milvus 是独立服务（Docker 容器），它没起来时
+    本进程照样能启动、接口照样能返回，只是每一次检索/入库都会失败。
+    只报 "ok" 等于把「服务正常但依赖全挂」这种状态藏起来——排查时看到
+    health 是绿的，就会去怀疑代码而不是去怀疑容器。
+    """
+    from src.vector_store import ensure_ready
+
+    ready, detail = ensure_ready()
+    return {
+        "status": "ok" if ready else "degraded",
+        "service": "DataLens Web API",
+        "vector_store": {
+            "backend": "milvus",
+            "ready": ready,
+            "detail": detail or None,
+        },
+    }
 
 
 # ================================================================
@@ -187,6 +224,7 @@ def ask(request: AskRequest, user: dict = Depends(get_current_user)):
     if not get_kb(request.kb_id):
         raise HTTPException(status_code=404, detail=f"知识库不存在: {request.kb_id}")
     require_kb_access(request.kb_id, user, "viewer")
+    _require_vector_store()  # 检索要靠向量库；挂了先给 503，别让它变成 500
 
     history = request.history or None
     result = rag_query(request.kb_id, request.question,
@@ -236,6 +274,7 @@ def ask_stream(request: AskRequest, user: dict = Depends(get_current_user)):
     if not get_kb(request.kb_id):
         raise HTTPException(status_code=404, detail=f"知识库不存在: {request.kb_id}")
     require_kb_access(request.kb_id, user, "viewer")
+    _require_vector_store()  # 与 /api/ask 同一条链路，同样先确认向量库可达
 
     gen, sources, contexts, retrieval_query, log_ref = stream_rag_query(
         request.kb_id, request.question, top_k=request.top_k,
@@ -391,6 +430,8 @@ async def upload(kb_id: str, file: UploadFile = File(...),
     if not get_kb(kb_id):
         raise HTTPException(status_code=404, detail=f"知识库不存在: {kb_id}")
     require_kb_access(kb_id, user, "editor")
+    # 在落盘之前检查：向量库不可用时提前返回，文件不会写进 uploads/ 变成孤儿原文
+    _require_vector_store()
 
     name = file.filename or "unnamed"
     if not any(name.lower().endswith(ext) for ext in ALLOWED_EXTENSIONS):
@@ -460,6 +501,7 @@ def reindex(kb_id: str, user: dict = Depends(get_current_user)):
     if not get_kb(kb_id):
         raise HTTPException(status_code=404, detail=f"知识库不存在: {kb_id}")
     require_kb_access(kb_id, user, "editor")
+    _require_vector_store()  # 重建索引=整库重写向量，库不可达时先拒绝
     return rebuild_kb(kb_id)
 
 
