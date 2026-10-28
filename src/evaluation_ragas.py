@@ -80,15 +80,64 @@ def _to_percent(v) -> float:
         return 0.0
 
 
+def _as_float(v):
+    """取数值；None / NaN / 非数字一律返回 None（表示「这道题没算出来」）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f != f else f
+
+
+def _mean_percent(values) -> float:
+    """把 0-1 分数列表求均值再转百分制，**忽略 NaN**。
+
+    为什么不能写 `sum(col) / len(col)`：ragas 在单题失败（超时、判分解析失败）时
+    该指标会给 NaN，而 `sum()` 一旦遇到 NaN 整个结果就是 NaN，`_to_percent` 再把
+    NaN 变成 0 —— **一道题超时就能让整批均分归零**。
+
+    2026-10-28 补跑时踩到过：逐题有 100 / 80.6 / 95 这样的高分，面板均分却显示 0.0。
+    现在改为按有效题数求均值（分母是真正算出来的题数，不是总题数），
+    调用方另附 `scored_cases` 说明每个指标用了几题。
+    """
+    valid = [f for f in (_as_float(v) for v in values) if f is not None]
+    return _to_percent(sum(valid) / len(valid)) if valid else 0.0
+
+
+def _preflight() -> str | None:
+    """跑评估前的依赖检查：向量库不可达就别开始。返回失败提示，可用时返回 None。
+
+    为什么必须前置：评估的第一步是逐题跑 rag_query，而检索依赖 Milvus（独立服务）。
+    服务没起时每题都会失败、四维全记 0——面板上会显示一份"看起来跑完了、分数惨不忍睹"
+    的存档，比直接报错更难判断原因。所以在这里拦住，给一句能照做的提示。
+
+    口径与 web_api 的 _require_vector_store() 一致（都走 ensure_ready），
+    区别只是评估有两种调用方（Streamlit 面板 / 命令行脚本），所以返回 error 字段
+    而不是抛 HTTPException。
+    """
+    from src.vector_store import ensure_ready
+
+    try:
+        ready, detail = ensure_ready()
+    except Exception as e:  # ensure_ready 自身不该抛，兜一层防它变成诡异 traceback
+        return f"向量库检查失败：{type(e).__name__}: {e}"
+    return None if ready else detail
+
+
 def run_ragas_eval(kb_id: str, test_questions: list[dict], top_k: int = 5) -> dict:
     """
     对一份测试集跑 RAGAS 四指标。
 
     test_questions: [{"question": "...", "reference": "...", ...}, ...]
     返回：{metrics: {name: 百分制均值}, details: [{question, answer, scores}]}
+    向量库不可达时返回 {"error": <可读提示>}，不会跑出一份全 0 的假结果。
     """
     if not test_questions:
         return {"error": "测试集为空"}
+
+    problem = _preflight()
+    if problem:
+        return {"error": problem}
 
     samples = []
     details = []
@@ -121,17 +170,22 @@ def run_ragas_eval(kb_id: str, test_questions: list[dict], top_k: int = 5) -> di
         raise_exceptions=False,  # 单题失败不拖垮整批，分数记 0
     )
 
-    # 3. 逐题分数 + 均值
+    # 3. 逐题分数 + 均值（均值忽略 NaN，见 _mean_percent）
     rows = result.to_pandas()
     metrics = {}
+    scored_cases = {}
     for name in METRIC_NAMES:
         col = rows[name].tolist()
-        metrics[name] = _to_percent(sum(col) / len(col) if col else 0)
+        valid = [v for v in (_as_float(x) for x in col) if v is not None]
+        scored_cases[name] = len(valid)
+        metrics[name] = _mean_percent(col)
 
     for i, detail in enumerate(details):
         detail["scores"] = {name: _to_percent(rows[name].iloc[i]) for name in METRIC_NAMES}
 
-    return {"metrics": metrics, "details": details}
+    # scored_cases 一并返回：面板要能说出"这个 37.6 是基于 8/10 题算的"，
+    # 否则读者会把「部分题没算出来」误当成「全部题都这么差」。
+    return {"metrics": metrics, "scored_cases": scored_cases, "details": details}
 
 
 # ================================================================
@@ -149,14 +203,24 @@ def compare_configs(kb_id: str, test_questions: list[dict],
     if not configs:
         return {"error": "配置为空"}
 
+    problem = _preflight()
+    if problem:
+        return {"error": problem}
+
     results = []
     for cfg in configs:
         top_k = cfg.get("top_k", 5)
         res = run_ragas_eval(kb_id, test_questions, top_k=top_k)
+        if "error" in res:
+            # 一组配置失败就整体中止，**不落存档**。否则历史里会多一份 metrics 全空的
+            # 记录，面板上看起来像"跑完了但特别差"，实际是根本没跑成。
+            return {"error": f"配置 {cfg.get('name', '?')} 评估失败：{res['error']}"}
         results.append({
             "name": cfg["name"],
             "config": cfg,
             "metrics": res.get("metrics", {}),
+            # 每个指标实际算出几题：均值是"按有效题数"求的，存档要留下分母
+            "scored_cases": res.get("scored_cases", {}),
             "details": res.get("details", []),
         })
 
@@ -185,14 +249,35 @@ def save_result(result: dict) -> str:
     return fname
 
 
-def list_history() -> list[dict]:
-    """列出所有历史对比存档（倒序，最新在前）。"""
+def _safe_archive_path(filename: str):
+    """把存档文件名解析成 EVAL_HISTORY_DIR 下的路径；任何越界写法返回 None。
+
+    这个校验是补上的：`filename` 直接从 URL 参数来（/api/eval/history/{filename}），
+    原先直接拼 `EVAL_HISTORY_DIR / filename`，等于允许 `../../.env` 这类写法读出
+    目录外的文件。只接受纯文件名 + .json 后缀。
+    """
+    name = os.path.basename(filename or "")
+    if not name or name != filename or not name.endswith(".json"):
+        return None
+    path = EVAL_HISTORY_DIR / name
+    return path if path.exists() else None
+
+
+def list_history(kb_id: str | None = None) -> list[dict]:
+    """列出所有历史对比存档（倒序，最新在前）。传 kb_id 时只返回该知识库的。
+
+    为什么要这个过滤：存档里记着 kb_id，但面板原先一律取"最新一份"——
+    换个知识库看评估，显示的还是上一个库的数字。过滤放在这里，
+    API 和 Streamlit 两个调用方都能用同一个口径。
+    """
     files = sorted(glob.glob(str(EVAL_HISTORY_DIR / "eval_*.json")), reverse=True)
     out = []
     for f in files:
         try:
             data = json.loads(open(f, encoding="utf-8").read())
         except (json.JSONDecodeError, OSError):
+            continue
+        if kb_id and data.get("kb_id") != kb_id:
             continue
         out.append({
             "file": os.path.basename(f),
@@ -206,8 +291,69 @@ def list_history() -> list[dict]:
 
 def load_history(filename: str) -> dict | None:
     """加载一份历史对比结果。"""
-    path = EVAL_HISTORY_DIR / filename
-    if not path.exists():
+    path = _safe_archive_path(filename)
+    if path is None:
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+# ================================================================
+# 检索层评测存档（scripts/eval_retrieval.py 产出）—— 只读访问
+#
+# 与 RAGAS 是**两件事**，刻意分开存两类文件、用两个前缀：
+#   · RAGAS（eval_*.json）        端到端：检索 + 生成，四维指标，需要 LLM 判分
+#   · 检索层（retrieval_eval_*.json）只测召回：Recall@K / Hit@K / MRR，纯计算
+# 之后那批检索优化（精排 A/B 的 Recall@5 0.960→1.000）留下的就是后者，
+# 原先没有任何界面入口，数据躺在 data/eval_history/ 里只能翻文件。
+# ================================================================
+
+RETRIEVAL_ARCHIVE_PREFIX = "retrieval_eval_"
+
+
+def list_retrieval_history(kb_id: str | None = None) -> list[dict]:
+    """列出检索层评测存档（倒序）。传 kb_id 时只返回该知识库的。
+
+    摘要只取面板要显示的那几个字段，details 留到详情接口再给（单份 26 题
+    的 details 有几十 KB，列表里不需要）。
+    `Recall@K` 这类键名里的 K 跟着存档自己的 top_k 走，不是写死的 5。
+    """
+    pattern = str(EVAL_HISTORY_DIR / f"{RETRIEVAL_ARCHIVE_PREFIX}*.json")
+    files = sorted(glob.glob(pattern), reverse=True)
+    out = []
+    for f in files:
+        try:
+            data = json.loads(open(f, encoding="utf-8").read())
+        except (json.JSONDecodeError, OSError):
+            continue
+        if kb_id and data.get("kb_id") != kb_id:
+            continue
+        summary = data.get("summary") or {}
+        k = data.get("top_k") or 5
+        out.append({
+            "file": os.path.basename(f),
+            "timestamp": data.get("timestamp", ""),
+            "kb_id": data.get("kb_id", ""),
+            "kb_name": data.get("kb_name", ""),
+            "top_k": k,
+            "rerank": data.get("rerank"),
+            "bm25_weight": data.get("bm25_weight"),
+            "vector_weight": data.get("vector_weight"),
+            "cases_total": summary.get("cases_total", 0),
+            "recall": summary.get(f"Recall@{k}"),
+            "hit": summary.get(f"Hit@{k}"),
+            "hit1": summary.get("Hit@1"),
+            "mrr": summary.get("MRR"),
+        })
+    return out
+
+
+def load_retrieval_history(filename: str) -> dict | None:
+    """加载一份检索层评测存档（含逐题 details）。"""
+    path = _safe_archive_path(filename)
+    if path is None or not path.name.startswith(RETRIEVAL_ARCHIVE_PREFIX):
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
