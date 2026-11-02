@@ -16,7 +16,10 @@ RAGAS 评估器 —— 用业界标准框架（ragas）跑四维指标，输出 
 
 对外 API：
   run_ragas_eval(kb_id, test_questions, top_k=5) -> dict
-      {metrics: {name: 0-100 均值, ...}, details: [{question, answer, scores: {...}}]}
+      {metrics: {name: 0-100 均值, ...},
+       scored_cases: {name: 算出来的题数}, failed_cases: {name: 没算出来的题数},
+       details: [{question, answer, scores: {name: 0-100 或 None}, failed_metrics: [...]}]}
+      scores 里 None 表示「这题没算出分」（超时 / 判分解析失败），与 0 分不同。
   compare_configs(kb_id, test_questions, configs) -> dict
       同一测试集多组配置各跑一遍，用于对比评分（如 top_k 调优）。
 """
@@ -80,6 +83,22 @@ def _to_percent(v) -> float:
         return 0.0
 
 
+def _percent_or_none(v) -> float | None:
+    """0-1 → 0-100 百分制；**没算出来就返回 None，不要变成 0.0**。
+
+    这是「0 分」和「没算」的分界线。ragas 在单题失败（LLM 超时、判分结果解析不出来）
+    时该指标给 NaN，而 `_to_percent` 会把 NaN 压成 0.0 —— 于是明细里「真的 0 分」
+    和「根本没打上分」长得一模一样。
+
+    2026-11-02 的 10 题试跑就踩到：CP 均值 69.5 是按 7 题算的，另外 3 题 TimeoutError，
+    但明细里那 3 题显示 CP=0.0，看起来像「检索完全没命中」。
+
+    均值侧用 `_mean_percent`（NaN 跳过、分母按有效题数），明细侧用这个函数保留 None。
+    """
+    f = _as_float(v)
+    return None if f is None else round(f * 100, 1)
+
+
 def _as_float(v):
     """取数值；None / NaN / 非数字一律返回 None（表示「这道题没算出来」）。"""
     try:
@@ -129,7 +148,8 @@ def run_ragas_eval(kb_id: str, test_questions: list[dict], top_k: int = 5) -> di
     对一份测试集跑 RAGAS 四指标。
 
     test_questions: [{"question": "...", "reference": "...", ...}, ...]
-    返回：{metrics: {name: 百分制均值}, details: [{question, answer, scores}]}
+    返回：{metrics: 百分制均值, scored_cases, failed_cases, details}
+          details 里 scores 的 None 表示该题该指标没算出来（超时 / 判分解析失败）。
     向量库不可达时返回 {"error": <可读提示>}，不会跑出一份全 0 的假结果。
     """
     if not test_questions:
@@ -167,7 +187,7 @@ def run_ragas_eval(kb_id: str, test_questions: list[dict], top_k: int = 5) -> di
         llm=_make_llm(),
         embeddings=_make_embeddings(),
         show_progress=True,
-        raise_exceptions=False,  # 单题失败不拖垮整批，分数记 0
+        raise_exceptions=False,  # 单题失败不拖垮整批，该题该指标记 NaN（明细里显示为未计分）
     )
 
     # 3. 逐题分数 + 均值（均值忽略 NaN，见 _mean_percent）
@@ -180,12 +200,21 @@ def run_ragas_eval(kb_id: str, test_questions: list[dict], top_k: int = 5) -> di
         scored_cases[name] = len(valid)
         metrics[name] = _mean_percent(col)
 
+    # 明细里保留 None：这题没算出分（超时 / 判分解析失败），不是 0 分。
+    # failed_metrics 直接给出是哪几个指标缺了，调用方不必自己去判空。
     for i, detail in enumerate(details):
-        detail["scores"] = {name: _to_percent(rows[name].iloc[i]) for name in METRIC_NAMES}
+        detail["scores"] = {name: _percent_or_none(rows[name].iloc[i]) for name in METRIC_NAMES}
+        detail["failed_metrics"] = [n for n in METRIC_NAMES if detail["scores"][n] is None]
 
     # scored_cases 一并返回：面板要能说出"这个 37.6 是基于 8/10 题算的"，
     # 否则读者会把「部分题没算出来」误当成「全部题都这么差」。
-    return {"metrics": metrics, "scored_cases": scored_cases, "details": details}
+    failed_cases = {name: total - scored_cases[name] for name in METRIC_NAMES}
+    return {
+        "metrics": metrics,
+        "scored_cases": scored_cases,
+        "failed_cases": failed_cases,
+        "details": details,
+    }
 
 
 # ================================================================
@@ -221,6 +250,9 @@ def compare_configs(kb_id: str, test_questions: list[dict],
             "metrics": res.get("metrics", {}),
             # 每个指标实际算出几题：均值是"按有效题数"求的，存档要留下分母
             "scored_cases": res.get("scored_cases", {}),
+            # 没算出来的题数（超时 / 判分解析失败）。和 scored_cases 互为补数，
+            # 单列一份是为了让读存档的人不用自己拿 test_size 去减。
+            "failed_cases": res.get("failed_cases", {}),
             "details": res.get("details", []),
         })
 

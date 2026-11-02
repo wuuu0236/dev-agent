@@ -120,6 +120,16 @@ _METRIC_LABELS = {
 }
 
 
+def _fmt_score(v) -> str:
+    """单题单项分数。None = 这题没算出分（超时 / 判分解析失败），**不是 0 分**。
+
+    存档里 None 与 0.0 是两回事：0.0 是「算了，得 0 分」（真的没命中 / 真的不忠实），
+    None 是「根本没算出来」。混着显示会让人把超时当成检索失败 —— 2026-11-02 那轮
+    CP 只有 7/10 计分，其余 3 题在明细里原本全显示 0.0，就是这个坑。
+    """
+    return "未计分" if v is None else f"{v:.1f}%"
+
+
 def _show_metrics(metrics: dict):
     """四张百分制指标卡。"""
     cols = st.columns(4)
@@ -136,7 +146,10 @@ def _show_details(details: list[dict]):
             if d.get("answer"):
                 st.markdown(f"*A:* {d['answer'][:220]}")
             if d.get("scores"):
-                st.caption("   ".join(f"{_METRIC_LABELS[k]}: {v:.1f}%" for k, v in d["scores"].items() if k in _METRIC_LABELS))
+                st.caption("   ".join(
+                    f"{_METRIC_LABELS[k]}: {_fmt_score(v)}"
+                    for k, v in d["scores"].items() if k in _METRIC_LABELS
+                ))
             st.divider()
 
 
@@ -153,6 +166,15 @@ def _show_comparison(cmp: dict):
     st.markdown(f"**对比结果（{cmp.get('test_size', 0)} 题 · {cmp.get('timestamp', '')}）**")
     st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
+    # 均值是按「有效题数」求的（见 evaluation_ragas._mean_percent），这里把分母摊开：
+    # 7/10 题算出来的 69.5 若不加说明，会被读成「10 题都只有 69.5」。
+    # 旧存档没有 failed_cases 字段，取不到就不出提示，不报错。
+    for res in cmp.get("results", []):
+        failed = res.get("failed_cases") or {}
+        missing = "、".join(f"{_METRIC_LABELS[k]} {v} 题" for k, v in failed.items() if v)
+        if missing:
+            st.caption(f"⚠️ {res['name']}：{missing}未计分（超时或判分失败，不计入均值）")
+
     with st.expander("🔍 逐题对比"):
         results = cmp.get("results", [])
         if not results:
@@ -162,7 +184,7 @@ def _show_comparison(cmp: dict):
             st.markdown(f"**Q{i + 1}:** {results[0]['details'][i]['question']}")
             for res in results:
                 sc = res["details"][i].get("scores", {})
-                line = "  ".join(f"{_METRIC_LABELS[k]}: {v:.1f}%" for k, v in sc.items() if k in _METRIC_LABELS)
+                line = "  ".join(f"{_METRIC_LABELS[k]}: {_fmt_score(v)}" for k, v in sc.items() if k in _METRIC_LABELS)
                 st.caption(f"· {res['name']}: {line}")
             st.divider()
 
