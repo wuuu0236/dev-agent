@@ -124,6 +124,16 @@ def main() -> None:
     for k, name in labels.items():
         if k in m:
             print(f"  {name:20} {m[k]:6.1f}   计分 {sc.get(k, 0)}/{len(picked)} 题")
+
+    # 补算账本：首轮有多少题没算出分、补算救回了多少。
+    # 没有这行，"计分 30/30"看不出是本来就顺，还是补算救回来的。
+    short = {"context_precision": "CP", "context_recall": "CR",
+             "faithfulness": "FA", "answer_relevancy": "AR"}
+    rt = res.get("retry") or {}
+    rec = {k: v for k, v in (rt.get("recovered") or {}).items() if v}
+    if rec:
+        detail = "、".join(f"{short.get(k, k)} {v} 题" for k, v in rec.items())
+        print(f"  {'补算':20} 共 {rt.get('rounds_used', 1)} 轮，救回 {detail}")
     print("=" * 58)
     print(f"存档：data/eval_history/eval_*.json（本次 {out['timestamp']}）")
 

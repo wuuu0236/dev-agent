@@ -6,18 +6,23 @@ RAGAS 评估器 —— 用业界标准框架（ragas）跑四维指标，输出 
     就是 RAGAS 的核心四指标，这里用 RAGAS 标准化计算（且保留手写版做对照/教学）。
   · 手写版是 1-5 分，RAGAS 输出 0-1，统一 ×100 变百分制展示。
 
-两个 DeepSeek / 硅基流动兼容坑（踩过，别回退）：
+三个 DeepSeek / 硅基流动兼容坑（踩过，别回退）：
   1. DeepSeek API 只接受 n=1。ragas 内部 n>1 的多次生成是通过
      prompts=[prompt]*n 实现的——所以设 bypass_n=True + ChatOpenAI(n=1)，
      API 层永远 n=1，多次生成照常。
   2. OpenAIEmbeddings 默认 check_embedding_ctx_length=True 会把文本先
      tiktoken 成 token 数组再请求，硅基流动 /embeddings 不接受整数数组，
      必须设 False 让 langchain 直接发字符串。
+  3. ragas 默认 RunConfig 是 timeout=180 / max_retries=10 / max_workers=16，
+     这套默认在 DeepSeek 上会成片超时（Context Precision 每题要调 10 次 LLM，
+     30 题就有 16 题算不出分）。必须显式传 RunConfig，并对缺指标的题做补算，
+     见 _run_config 和 RAGAS_* 常量。
 
 对外 API：
   run_ragas_eval(kb_id, test_questions, top_k=5) -> dict
       {metrics: {name: 0-100 均值, ...},
        scored_cases: {name: 算出来的题数}, failed_cases: {name: 没算出来的题数},
+       retry: {rounds_used, first_round_missing, recovered},
        details: [{question, answer, scores: {name: 0-100 或 None}, failed_metrics: [...]}]}
       scores 里 None 表示「这题没算出分」（超时 / 判分解析失败），与 0 分不同。
   compare_configs(kb_id, test_questions, configs) -> dict
@@ -30,6 +35,7 @@ from datetime import datetime
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from ragas import EvaluationDataset, SingleTurnSample, evaluate
+from ragas.run_config import RunConfig
 from ragas.llms import _LangchainLLMWrapper
 from ragas.embeddings import _LangchainEmbeddingsWrapper
 from ragas.metrics import context_precision, context_recall, faithfulness, answer_relevancy
@@ -41,6 +47,25 @@ from src.rag_qa import rag_query
 load_dotenv()
 
 EVAL_HISTORY_DIR = DATA_DIR / "eval_history"
+
+# RAGAS 判分时的超时 / 并发 / 补算（都可用环境变量覆盖）
+#
+#   RAGAS_TIMEOUT       单次 LLM 调用最长等待秒数。ragas 默认 180，在 DeepSeek 上偏短：
+#                       Context Precision 要先让模型写理由、再下判决，单题 5 个 chunk
+#                       就是 10 次调用，慢一点就撞线。
+#   RAGAS_MAX_RETRIES   ragas 内部重试次数，默认 10 且带指数退避 —— 配大了只会把整体
+#                       拖长，真正的兜底交给外层「补算轮」。压到 1，失败就交给补算。
+#   RAGAS_MAX_WORKERS   并发数。ragas 默认 16 会把 DeepSeek 的限速打满，反而成片超时。
+#   RAGAS_RETRY_ROUNDS  补算轮数（不含首轮）。首轮 30 题里 16 题超时，补算轮只剩 16 题，
+#                       并发压力骤降，同一道题往往第二轮就出来了。
+#
+# 依据：2026-11-02 用默认配置跑 30 题，CP 只有 14/30 算出分（16 条 TimeoutError），
+# 且同一道题两轮分数从 100 跳到「未计分」，说明缺的那一半是测量噪声而非题目差异。
+RAGAS_TIMEOUT = int(os.getenv("RAGAS_TIMEOUT", "300"))
+RAGAS_MAX_RETRIES = int(os.getenv("RAGAS_MAX_RETRIES", "1"))
+RAGAS_MAX_WAIT = int(os.getenv("RAGAS_MAX_WAIT", "15"))
+RAGAS_MAX_WORKERS = int(os.getenv("RAGAS_MAX_WORKERS", "8"))
+RAGAS_RETRY_ROUNDS = int(os.getenv("RAGAS_RETRY_ROUNDS", "2"))
 
 # 四指标 = 手写版的四维
 METRICS = [context_precision, context_recall, faithfulness, answer_relevancy]
@@ -70,6 +95,20 @@ def _make_embeddings():
             base_url=EMBEDDING_API_BASE,
             check_embedding_ctx_length=False,  # 硅基流动不接受 token 数组 input
         )
+    )
+
+
+def _run_config() -> RunConfig:
+    """ragas 的超时 / 并发 / 重试配置（默认值针对 DeepSeek 调过，见文件头常量）。
+
+    seed 固定 42：抽样和判分里若用到随机性，同一份测试集重跑才可比。
+    """
+    return RunConfig(
+        timeout=RAGAS_TIMEOUT,
+        max_retries=RAGAS_MAX_RETRIES,
+        max_wait=RAGAS_MAX_WAIT,
+        max_workers=RAGAS_MAX_WORKERS,
+        seed=42,
     )
 
 
@@ -148,8 +187,9 @@ def run_ragas_eval(kb_id: str, test_questions: list[dict], top_k: int = 5) -> di
     对一份测试集跑 RAGAS 四指标。
 
     test_questions: [{"question": "...", "reference": "...", ...}, ...]
-    返回：{metrics: 百分制均值, scored_cases, failed_cases, details}
-          details 里 scores 的 None 表示该题该指标没算出来（超时 / 判分解析失败）。
+    返回：{metrics: 百分制均值, scored_cases, failed_cases, retry, details}
+          details 里 scores 的 None 表示该题该指标没算出来（超时 / 判分解析失败）；
+          缺指标的题会自动补算 RAGAS_RETRY_ROUNDS 轮，retry 里记录救回了多少。
     向量库不可达时返回 {"error": <可读提示>}，不会跑出一份全 0 的假结果。
     """
     if not test_questions:
@@ -179,40 +219,80 @@ def run_ragas_eval(kb_id: str, test_questions: list[dict], top_k: int = 5) -> di
         })
         print(f"  [生成] {idx}/{total}  {item['question'][:24]}", flush=True)
 
-    # 2. RAGAS 打分（LLM judge + 语义相似度）
-    dataset = EvaluationDataset(samples=samples)
-    result = evaluate(
-        dataset=dataset,
-        metrics=list(METRICS),
-        llm=_make_llm(),
-        embeddings=_make_embeddings(),
-        show_progress=True,
-        raise_exceptions=False,  # 单题失败不拖垮整批，该题该指标记 NaN（明细里显示为未计分）
-    )
+    # 2. RAGAS 打分（LLM judge + 语义相似度），缺指标的题分轮补算
+    #
+    # 为什么不是"evaluate 一次就完事"：Context Precision 对每个 chunk 要调两次 LLM
+    # （先写理由、再下判决），5 个 chunk 就是 10 次调用/题。30 题挂在同一批并发上，
+    # 撞到限速就成片 TimeoutError —— 2026-11-02 默认配置下 CP 只算出 14/30 题。
+    #
+    # 这里改成：先跑一轮 → 把仍缺指标的题拎出来单独再跑（最多 RAGAS_RETRY_ROUNDS 轮）。
+    # 补算轮待办题数骤减（30 → 16 → 少量），并发压力随之下降，同一道题常常第二轮就出分。
+    # 补算仍失败的保留 None，**绝不填 0**，否则就又回到"超时伪装成 0 分"的老问题。
+    scores_by_case = [{name: None for name in METRIC_NAMES} for _ in samples]
+    rounds_used = 0
+    first_round_missing: dict[str, int] = {}
 
-    # 3. 逐题分数 + 均值（均值忽略 NaN，见 _mean_percent）
-    rows = result.to_pandas()
+    for round_idx in range(RAGAS_RETRY_ROUNDS + 1):
+        pending = [i for i, row in enumerate(scores_by_case)
+                   if any(row[name] is None for name in METRIC_NAMES)]
+        if not pending:
+            break
+        rounds_used = round_idx + 1
+        if round_idx > 0:
+            print(f"  [补算] 第 {round_idx} 轮：{len(pending)} 题仍缺指标，重跑", flush=True)
+        res = evaluate(
+            dataset=EvaluationDataset(samples=[samples[i] for i in pending]),
+            metrics=list(METRICS),
+            llm=_make_llm(),
+            embeddings=_make_embeddings(),
+            run_config=_run_config(),
+            show_progress=True,
+            raise_exceptions=False,  # 单题失败不拖垮整批，该题该指标记 NaN（明细里显示为未计分）
+        )
+        rows = res.to_pandas()
+        for local_i, global_i in enumerate(pending):
+            for name in METRIC_NAMES:
+                v = _as_float(rows[name].iloc[local_i])
+                if v is not None and scores_by_case[global_i][name] is None:
+                    scores_by_case[global_i][name] = v
+        # 首轮结束时缺多少：这是"没补算的话会长什么样"，留存下来才能说清补算救了几个
+        if round_idx == 0:
+            first_round_missing = {
+                n: total - sum(1 for r in scores_by_case if r[n] is not None)
+                for n in METRIC_NAMES
+            }
+
+    # 3. 逐题分数 + 均值（均值忽略 None，见 _mean_percent）
     metrics = {}
     scored_cases = {}
     for name in METRIC_NAMES:
-        col = rows[name].tolist()
-        valid = [v for v in (_as_float(x) for x in col) if v is not None]
+        col = [row[name] for row in scores_by_case]
+        valid = [v for v in col if v is not None]
         scored_cases[name] = len(valid)
         metrics[name] = _mean_percent(col)
 
     # 明细里保留 None：这题没算出分（超时 / 判分解析失败），不是 0 分。
     # failed_metrics 直接给出是哪几个指标缺了，调用方不必自己去判空。
     for i, detail in enumerate(details):
-        detail["scores"] = {name: _percent_or_none(rows[name].iloc[i]) for name in METRIC_NAMES}
+        detail["scores"] = {name: _percent_or_none(scores_by_case[i][name]) for name in METRIC_NAMES}
         detail["failed_metrics"] = [n for n in METRIC_NAMES if detail["scores"][n] is None]
 
     # scored_cases 一并返回：面板要能说出"这个 37.6 是基于 8/10 题算的"，
     # 否则读者会把「部分题没算出来」误当成「全部题都这么差」。
     failed_cases = {name: total - scored_cases[name] for name in METRIC_NAMES}
+    recovered = {n: first_round_missing.get(n, 0) - failed_cases[n] for n in METRIC_NAMES}
     return {
         "metrics": metrics,
         "scored_cases": scored_cases,
         "failed_cases": failed_cases,
+        # 补算账本：首轮缺多少 → 救回多少 → 最终仍缺多少。
+        # 有它才能判断"这个均值靠不靠得住"：救不回的比例高，说明不是偶发超时。
+        "retry": {
+            "rounds_used": rounds_used,
+            "max_rounds": RAGAS_RETRY_ROUNDS + 1,
+            "first_round_missing": first_round_missing,
+            "recovered": recovered,
+        },
         "details": details,
     }
 
@@ -253,6 +333,8 @@ def compare_configs(kb_id: str, test_questions: list[dict],
             # 没算出来的题数（超时 / 判分解析失败）。和 scored_cases 互为补数，
             # 单列一份是为了让读存档的人不用自己拿 test_size 去减。
             "failed_cases": res.get("failed_cases", {}),
+            # 补算账本（首轮缺多少、救回多少、跑了几轮）
+            "retry": res.get("retry", {}),
             "details": res.get("details", []),
         })
 
